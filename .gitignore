@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# Env & secrets
+.env
+
+# Database & build
+*.db
+*.db-journal
+dist/
+
+# Uploads (runtime)
+backend/uploads/*
+parser-service/uploads/*
+!**/uploads/.gitkeep
+
+# OS / editor
+.DS_Store

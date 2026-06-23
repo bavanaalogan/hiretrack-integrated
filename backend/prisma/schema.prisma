@@ -1,0 +1,213 @@
+// ATS data model.
+// Using SQLite for zero-setup local dev. To move to Postgres later:
+//   1. change provider to "postgresql"
+//   2. set DATABASE_URL to your Postgres connection string
+//   3. run `npx prisma migrate dev`
+// (SQLite has no native enums, so stages/roles are stored as strings and
+//  validated in the application layer — see src/lib/constants.js)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         String   @default("RECRUITER") // ADMIN | RECRUITER | HIRING_MANAGER
+  createdAt    DateTime @default(now())
+
+  jobsOwned       Job[]           @relation("HiringManager")
+  applications    Application[]   @relation("ApplicationOwner")
+  notes           Note[]
+  ratings         Rating[]
+  activityLogs    ActivityLog[]
+  interviews      Interview[]     @relation("Interviewer")
+  scorecards      Scorecard[]
+  notifications   Notification[]
+}
+
+model Job {
+  id              String   @id @default(cuid())
+  title           String
+  department      String?
+  location        String?
+  description     String?
+  status          String   @default("OPEN") // OPEN | ON_HOLD | CLOSED
+  hiringManager   User?    @relation("HiringManager", fields: [hiringManagerId], references: [id])
+  hiringManagerId String?
+  createdAt       DateTime @default(now())
+
+  // --- JD matching config (used by the local scoring engine) ---
+  requiredSkills    String  @default("[]") // JSON array of strings
+  niceToHaveSkills  String  @default("[]") // JSON array of strings
+  minYearsExperience Int    @default(0)
+  scoreThreshold    Int     @default(70)   // >= advances automatically; below is flagged
+  shortlistThreshold Int    @default(70)   // interview score needed to shortlist for next round
+  maxInterviewRounds Int    @default(2)    // cap on rounds before an automated decision is forced
+  autoRejectBelow   Boolean @default(false) // if true, auto-reject below-threshold (default: human review)
+
+  applications Application[]
+}
+
+model Candidate {
+  id         String   @id @default(cuid())
+  name       String
+  email      String
+  phone      String?
+  resumeUrl  String?
+  resumeText String?  // parsed text used by the scoring engine
+  parsedData String?  // JSON: structured resume from the LLM parser service (skills, experience, etc.)
+  parserSource String? // which parser produced parsedData: 'llm' | 'heuristic-fallback' | 'none'
+  source     String?  // e.g. LinkedIn, Referral, Careers Page
+  createdAt  DateTime @default(now())
+
+  applications Application[]
+}
+
+model Application {
+  id          String   @id @default(cuid())
+  candidate   Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  candidateId String
+  job         Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId       String
+  stage       String    @default("APPLIED") // APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED
+  owner       User?     @relation("ApplicationOwner", fields: [ownerId], references: [id])
+  ownerId     String?
+  appliedAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // --- Local matching results ---
+  matchScore       Int?     // 0-100 from the scoring engine
+  matchBreakdown   String?  // JSON: { skillCoverage, similarity, experienceMatch, matchedSkills, missingSkills }
+  flaggedForReview Boolean  @default(false) // scored below threshold -> needs a human
+  currentRound     Int      @default(0)
+
+  notes        Note[]
+  ratings      Rating[]
+  activityLogs ActivityLog[]
+  interviews   Interview[]
+  scorecards   Scorecard[]
+  handoff      OnboardingHandoff?
+  offer        Offer?
+
+  @@unique([candidateId, jobId]) // a candidate applies to a given job once
+}
+
+model Note {
+  id            String   @id @default(cuid())
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId String
+  author        User     @relation(fields: [authorId], references: [id])
+  authorId      String
+  body          String
+  createdAt     DateTime @default(now())
+}
+
+model Rating {
+  id            String   @id @default(cuid())
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId String
+  author        User     @relation(fields: [authorId], references: [id])
+  authorId      String
+  score         Int      // 1-5
+  criteria      String?
+  createdAt     DateTime @default(now())
+}
+
+model ActivityLog {
+  id            String   @id @default(cuid())
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId String
+  actor         User?    @relation(fields: [actorId], references: [id])
+  actorId       String?
+  action        String   // e.g. STAGE_CHANGED, NOTE_ADDED, CREATED
+  fromStage     String?
+  toStage       String?
+  createdAt     DateTime @default(now())
+}
+
+// --- Interviews & feedback ---
+model Interview {
+  id            String   @id @default(cuid())
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId String
+  interviewer   User     @relation("Interviewer", fields: [interviewerId], references: [id])
+  interviewerId String
+  round         Int      @default(1)
+  scheduledAt   DateTime
+  status        String   @default("SCHEDULED") // SCHEDULED | COMPLETED | CANCELLED
+  createdAt     DateTime @default(now())
+
+  scorecard     Scorecard?
+}
+
+model Scorecard {
+  id             String   @id @default(cuid())
+  interview      Interview @relation(fields: [interviewId], references: [id], onDelete: Cascade)
+  interviewId    String   @unique
+  application    Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId  String
+  author         User     @relation(fields: [authorId], references: [id])
+  authorId       String
+  overallScore   Int      // 0-100
+  recommendation String   // STRONG_YES | YES | NO | STRONG_NO
+  criteria       String?  // JSON: [{ name, score }]
+  comments       String?
+  createdAt      DateTime @default(now())
+}
+
+// --- Automated offer letters ---
+// Generated automatically when an application reaches the OFFER stage (either
+// by clearing the final interview round or by manual promotion). The letter
+// body is rendered from a template; status tracks the lifecycle.
+model Offer {
+  id            String   @id @default(cuid())
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId String   @unique
+  status        String   @default("DRAFT") // DRAFT | SENT | ACCEPTED | DECLINED | RESCINDED
+  title         String                      // job title at time of offer
+  salary        String?                     // free-form (e.g. "$120,000 / year")
+  startDate     DateTime?
+  expiresAt     DateTime?
+  subject       String                      // email subject line
+  body          String                      // full rendered letter text
+  generatedBy   String   @default("AUTO")   // AUTO | <userId> if manually (re)generated
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// In-app notifications (no external email; drafts are generated for manual send).
+model Notification {
+  id        String   @id @default(cuid())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  type      String   // NEW_APPLICANT | FLAGGED | INTERVIEW_ASSIGNED | FEEDBACK_DUE | SHORTLISTED
+  message   String
+  link      String?  // e.g. /jobs/:id
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+// --- HRMS integration boundary (Phase 4 stub) ---
+// When an Application reaches HIRED, a recruiter triggers a handoff.
+// This record is the bridge between the ATS and the HRMS onboarding flow.
+// It is intentionally idempotent: status tracks the sync lifecycle and
+// hrmsEmployeeId stores the id returned by the HRMS so retries are safe.
+model OnboardingHandoff {
+  id             String   @id @default(cuid())
+  application    Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId  String   @unique
+  status         String   @default("PENDING") // PENDING | SENT | CONFIRMED | FAILED
+  hrmsEmployeeId String?
+  payload        String?  // JSON snapshot of the NewHire contract sent to HRMS
+  error          String?
+  createdAt      DateTime @default(now())
+  syncedAt       DateTime?
+}

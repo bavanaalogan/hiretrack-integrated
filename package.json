@@ -1,0 +1,12 @@
+{
+  "name": "hiretrack-integrated",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Hiretrack ATS integrated with the LLM resume-parser microservice, with automated interview-round limits and offer-letter generation.",
+  "scripts": {
+    "setup:backend": "cd backend && npm install && npx prisma generate && npx prisma migrate deploy && npm run seed",
+    "setup:frontend": "cd frontend && npm install",
+    "setup:parser": "cd parser-service && python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt",
+    "dev": "bash run.sh"
+  }
+}
